@@ -128,12 +128,29 @@ fn row_of(s: &soundcraft_model::Session, rows: &[ClipRow], target: ScrollTarget)
 }
 
 /// Clips panel with a filter and a revision-cached list of audio sources and clips.
+#[cfg(any(unix, windows))]
+mod sample_library;
+
 pub fn clip_list(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let header = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 22.0));
     panel_header(ui, "CLIPS");
     let focus = Rect::from_center_size(pos2(header.max.x - 18.0, header.center().y), vec2(28.0, 18.0));
     super::list_focus::button(app, ui, focus, super::list_focus::List::Clips);
+    #[cfg(any(unix, windows))]
+    {
+        let id = egui::Id::unique("clips-samples-tab");
+        let mut samples = ui.ctx().data_mut(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut samples, false, "Clips");
+            ui.selectable_value(&mut samples, true, "Samples");
+        });
+        ui.ctx().data_mut(|d| d.insert_temp(id, samples));
+        if samples {
+            sample_library::show(app, ui);
+            return;
+        }
+    }
     let fkey = egui::Id::unique("clip_filter");
     let mut filter: String = ui.ctx().memory(|m| m.data.get_temp(fkey)).unwrap_or_default();
     let hint = crate::localization::text("🔍 Find clips");
