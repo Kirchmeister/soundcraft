@@ -396,7 +396,7 @@ pub(super) fn bar_drag(resp: &egui::Response) -> egui::Vec2 {
 }
 
 /// Draw and drag the horizontal timeline scrollbar; its thumb reflects the visible sample range plus trailing space.
-pub(super) fn hscrollbar(app: &mut SoundApp, ui: &mut Ui, sb: Rect, tl: Rect) {
+pub(crate) fn hscrollbar(app: &mut SoundApp, ui: &mut Ui, sb: Rect, tl: Rect) {
     let t = Tokens::current();
     ui.painter().rect_filled(sb, 0.0, t.panel_bg);
     let end = content_end(app, ui.ctx());
@@ -583,6 +583,12 @@ pub(super) fn follow_playhead(app: &mut SoundApp, tl: Rect) {
         let s = app.engine.session();
         let x = x_of(s, tl, pos);
         (ScrollFollowMode::parse(&s.edit.scrolling), s.edit.zoom.scroll, s.edit.zoom.samples_per_px, x >= tl.min.x && x <= tl.max.x)
+    };
+    // A linked piano roll follows playback without changing the project's scrolling preference.
+    let mode = if app.ui.show_midi_editor && app.midi.follow_link {
+        ScrollFollowMode::Continuous
+    } else {
+        mode
     };
     let layout = &mut app.edit_layout;
     // A zoom moves the scroll (it keeps the spot under the pointer, or the insertion point, in place),
