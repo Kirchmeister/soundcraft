@@ -48,6 +48,10 @@ pub struct MidiEditorState {
     pub(crate) revealed: Option<u8>,
     pub drag: Option<NoteDrag>,
     pub scroll: f32,
+    pub(crate) follow_link: bool,
+    manual_height: Option<f32>,
+    last_height: f32,
+    fitted: Option<(i32, i32, i32)>,
     /// When the wheel last moved in a run that began beside the notes, and where the pointer was beside them.
     pub(crate) wheel_beside: Option<(f64, egui::Pos2)>,
     pub clip: Option<ClipId>,
@@ -692,6 +696,7 @@ fn reselected(notes: &[soundcraft_midi::Note], others: &[soundcraft_midi::Note],
 /// The piano roll's geometry: where it is drawn and how ticks and pitches map onto it.
 #[derive(Clone, Copy)]
 struct Roll<'a> {
+    row_h: f32,
     timeline: Option<(&'a Session, f32)>,
     slip: bool,
     sequence: &'a soundcraft_midi::Sequence,
@@ -750,11 +755,11 @@ impl<'a> Roll<'a> {
     }
 
     fn y_of(&self, pitch: i32) -> f32 {
-        self.roll.min.y + (127 - pitch) as f32 * ROW_H - self.scroll
+        self.roll.min.y + (127 - pitch) as f32 * self.row_h - self.scroll
     }
 
     fn pitch_at(&self, y: f32) -> i32 {
-        127 - ((y - self.roll.min.y + self.scroll) / ROW_H).floor() as i32
+        127 - ((y - self.roll.min.y + self.scroll) / self.row_h).floor() as i32
     }
 
     fn drag_ticks(&self, from: f32, to: f32) -> i64 {
@@ -774,7 +779,7 @@ impl<'a> Roll<'a> {
     /// The rectangle a note of `pitch` from `start` for `length` ticks takes, at least 3 points wide.
     fn note_rect(&self, start: i64, length: i64, pitch: i32) -> Rect {
         let y = self.y_of(pitch);
-        Rect::from_min_max(pos2(self.x_of(start), y), pos2(self.x_of(start.saturating_add(length)).max(self.x_of(start) + 3.0), y + ROW_H))
+        Rect::from_min_max(pos2(self.x_of(start), y), pos2(self.x_of(start.saturating_add(length)).max(self.x_of(start) + 3.0), y + self.row_h))
     }
 
     /// The note under `pos`, and the end it trims when `pos` is in that end's zone ([`trim_zone`]).
@@ -826,6 +831,7 @@ pub fn least_size(s: &Session) -> egui::Vec2 {
 }
 
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
+    app.midi.follow_link = false;
     // Painter-only contents do not advance the layout. Claim the resized
     // space, including the empty state, so the dock keeps its chosen height.
     ui.take_available_space();
@@ -858,14 +864,27 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     }
     let mut info_x = tool_palette(app, ui, header, palette_x);
     let id = egui::Id::unique("soundcraft-midi-time-link");
-    let mut linked = ui.ctx().data_mut(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    let mut linked = ui.ctx().data_mut(|d| d.get_temp::<bool>(id).unwrap_or(true));
+    let mut zoom = 0;
+    let mut fit = false;
     if MidiEditorView::current(app.engine.session()) == MidiEditorView::PianoRoll {
         let button = Rect::from_min_size(pos2(info_x, header.min.y), vec2(48.0, header.height()));
         if ui.place(button, egui::Button::new("Sync").selected(linked)).on_hover_text("Follow Edit timeline zoom and scroll").clicked() {
             linked = !linked;
             ui.ctx().data_mut(|d| d.insert_temp(id, linked));
         }
-        info_x += 52.0;
+        info_x += 50.0;
+        for (caption, width, tip) in [("Fit", 32.0, "Fit pitches in this clip"), ("−", 22.0, "Show more pitches"), ("+", 22.0, "Make keys taller")] {
+            let r = Rect::from_min_size(pos2(info_x, header.min.y), vec2(width, header.height()));
+            if ui.place(r, egui::Button::new(caption).selected(caption == "Fit" && app.midi.manual_height.is_none())).on_hover_text(tip).clicked() {
+                match caption {
+                    "Fit" => fit = true,
+                    "+" => zoom = 1,
+                    _ => zoom = -1,
+                }
+            }
+            info_x += width + 2.0;
+        }
     }
     live_region(app, ui, header);
     let Some(cid) = target_clip(app) else {
@@ -978,19 +997,41 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let [left, _, right, _] = app.edit_layout.timeline;
     let timeline = (linked && right.min(roll.max.x) > left.max(roll.min.x)).then_some((s.as_ref(), left));
     let mut roll = roll;
+    app.midi.follow_link = timeline.is_some();
     if timeline.is_some() {
         roll.min.x = left.max(roll.min.x);
         roll.max.x = right.min(roll.max.x);
     }
     let keys = Rect::from_min_max(pos2(roll.min.x - KEY_W, roll.min.y), pos2(roll.min.x, roll.max.y));
-    let vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, full.max.y - 2.0));
-    // Vertical range: centre on a clip's notes the first time the roll shows it.
-    let rows = (roll.height() / ROW_H).floor() as i32;
-    if app.midi.centred.replace(cid) != Some(cid) {
-        let hi = sequence.notes.iter().map(|n| i32::from(n.pitch)).max().unwrap_or(72);
-        let lo = sequence.notes.iter().map(|n| i32::from(n.pitch)).min().unwrap_or(48);
-        app.midi.scroll = (127 - (hi + lo) / 2 - rows / 2) as f32 * ROW_H;
+    let mut vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, full.max.y - 2.0));
+    if timeline.is_some() {
+        let sb = Rect::from_min_max(pos2(vel.min.x, vel.max.y - 14.0), vel.max);
+        vel.max.y = sb.min.y;
+        ui.push_id("midi-shared-scroll", |ui| crate::edit_window::scroll::hscrollbar(app, ui, sb, roll));
     }
+    let changed = app.midi.centred.replace(cid) != Some(cid);
+    if changed || fit {
+        app.midi.manual_height = None;
+        app.midi.fitted = None;
+    }
+    let (lo, hi) = sequence.notes.iter().fold((127, 0), |(lo, hi), n| (lo.min(i32::from(n.pitch)), hi.max(i32::from(n.pitch))));
+    let (lo, hi) = if sequence.notes.is_empty() { (48, 72) } else { (lo, hi) };
+    let bounds = (lo, hi, roll.height().round() as i32);
+    let auto = if sequence.notes.is_empty() { ROW_H } else { fit_height(roll.height(), lo, hi) };
+    let old = app.midi.last_height.max(1.0);
+    if zoom != 0 {
+        app.midi.manual_height = Some((app.midi.manual_height.unwrap_or(auto) * if zoom > 0 { 1.25 } else { 0.8 }).clamp(2.0, 60.0));
+    }
+    let row_h = app.midi.manual_height.unwrap_or(auto).max(roll.height() / 128.0);
+    let rows = (roll.height() / row_h).floor() as i32;
+    if changed || fit || (app.midi.manual_height.is_none() && app.midi.fitted != Some(bounds)) {
+        app.midi.scroll = (127.5 - (hi + lo) as f32 * 0.5) * row_h - roll.height() * 0.5;
+    } else if old != row_h {
+        let half = roll.height() * 0.5;
+        app.midi.scroll = (app.midi.scroll + half) * row_h / old - half;
+    }
+    app.midi.last_height = row_h;
+    app.midi.fitted = Some(bounds);
     // Other tracks shown or hidden from the Tracks list, a command or automation change the roll
     // away from focus: say so once, through the live region.
     if app.midi.reference.as_ref().is_some_and(|seen| *seen != shown) {
@@ -1018,12 +1059,12 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         let at = app.midi.wheel_beside.filter(|_| over_notes).map(|(_, at)| at).or(pointer);
         app.midi.wheel_beside = at.map(|at| (now, at));
     }
-    app.midi.scroll = app.midi.scroll.clamp(0.0, (128.0 * ROW_H - roll.height()).max(0.0));
+    app.midi.scroll = app.midi.scroll.clamp(0.0, (128.0 * row_h - roll.height()).max(0.0));
     let scroll = app.midi.scroll;
     let px_per_tick = roll.width() / span_ticks as f32;
     let preview = preview.filter(|p| p.len() == sequence.notes.len());
     let slip = s.edit.edit_mode == soundcraft_model::EditMode::Slip;
-    let mut g = Roll { timeline, slip, sequence, preview: preview.as_deref(), roll, keys, vel, px_per_tick, start_tick, span_ticks, len_ticks, scroll, grid_ticks, rows };
+    let mut g = Roll { row_h, timeline, slip, sequence, preview: preview.as_deref(), roll, keys, vel, px_per_tick, start_tick, span_ticks, len_ticks, scroll, grid_ticks, rows };
     if timeline.is_some() {
         let visible = g.tick_at_x(roll.max.x) - g.tick_at_x(roll.min.x);
         g.px_per_tick = roll.width() / visible.max(1.0) as f32;
@@ -1591,6 +1632,11 @@ fn grid_menu(app: &mut SoundApp, ui: &mut Ui) -> f32 {
     width
 }
 
+fn fit_height(height: f32, lo: i32, hi: i32) -> f32 {
+    // One spare semitone on each side. Leave room to add notes to a single-pitch clip.
+    (height / (hi - lo + 3).max(5) as f32).clamp(1.0, 40.0)
+}
+
 /// Background rows, piano keys and the grid.
 fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
     let Roll { roll, keys, px_per_tick, len_ticks, grid_ticks, rows, .. } = *g;
@@ -1599,9 +1645,9 @@ fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
     for r in 0..=rows + 1 {
         let pitch = top - r;
         let y = g.y_of(pitch);
-        let row = Rect::from_min_size(pos2(roll.min.x, y), vec2(roll.width(), ROW_H));
+        let row = Rect::from_min_size(pos2(roll.min.x, y), vec2(roll.width(), g.row_h));
         painter.rect_filled(row, 0.0, if is_black(pitch) { ROW_BLACK } else { ROW_WHITE });
-        let key = Rect::from_min_size(pos2(keys.min.x, y), vec2(KEY_W - 2.0, ROW_H - 1.0));
+        let key = Rect::from_min_size(pos2(keys.min.x, y), vec2(KEY_W - 2.0, g.row_h - 1.0));
         painter.rect_filled(key, 1.0, if is_black(pitch) { Color32::from_rgb(20, 20, 20) } else { Color32::from_rgb(225, 225, 225) });
         if pitch.rem_euclid(12) == 0 && (0..=127).contains(&pitch) {
             painter.text(
@@ -1611,7 +1657,7 @@ fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
                 regular(8.0),
                 Color32::from_rgb(40, 40, 40),
             );
-            painter.line_segment([pos2(roll.min.x, y + ROW_H), pos2(roll.max.x, y + ROW_H)], Stroke::new(1.0, Color32::from_rgb(64, 64, 68)));
+            painter.line_segment([pos2(roll.min.x, y + g.row_h), pos2(roll.max.x, y + g.row_h)], Stroke::new(1.0, Color32::from_rgb(64, 64, 68)));
         }
     }
     // Grid.
@@ -1816,7 +1862,7 @@ fn note_pointer(
                 .filter(|(_, n)| {
                     let r = Rect::from_min_max(
                         pos2(g.x_of(n.start), g.y_of(i32::from(n.pitch))),
-                        pos2(g.x_of(n.start + n.length), g.y_of(i32::from(n.pitch)) + ROW_H),
+                        pos2(g.x_of(n.start + n.length), g.y_of(i32::from(n.pitch)) + g.row_h),
                     );
                     r.intersects(band)
                 })
@@ -1829,7 +1875,7 @@ fn note_pointer(
         && let (Some(d), Some(p)) = (&mut app.midi.drag, resp.interact_pointer_pos())
     {
         d.dx_ticks = g.drag_ticks(d.start.x, p.x);
-        d.dy_semi = -((p.y - d.start.y) / ROW_H).round() as i64;
+        d.dy_semi = -((p.y - d.start.y) / g.row_h).round() as i64;
         d.copy = ui.input(|i| i.modifiers.alt);
     }
     // egui ends the drag on Escape as on a release: drop it first, so it isn't committed.
@@ -2148,8 +2194,8 @@ fn piano_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, track: TrackId) {
             let y = g.y_of(next);
             if y < g.roll.min.y {
                 app.midi.scroll -= g.roll.min.y - y;
-            } else if y + ROW_H > g.roll.max.y {
-                app.midi.scroll += y + ROW_H - g.roll.max.y;
+            } else if y + g.row_h > g.roll.max.y {
+                app.midi.scroll += y + g.row_h - g.roll.max.y;
             }
             announce(app, soundcraft_midi::note_name(u8::try_from(next).unwrap_or(60)));
         }
@@ -2174,7 +2220,7 @@ fn piano_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, track: TrackId) {
     }
     // Light the key that sounds, and ring the chosen one while the keys have the focus.
     let painter = ui.painter().with_clip_rect(g.keys);
-    let key_rect = |pitch: u8| Rect::from_min_size(pos2(g.keys.min.x, g.y_of(i32::from(pitch))), vec2(KEY_W - 2.0, ROW_H - 1.0));
+    let key_rect = |pitch: u8| Rect::from_min_size(pos2(g.keys.min.x, g.y_of(i32::from(pitch))), vec2(KEY_W - 2.0, g.row_h - 1.0));
     if let Some(pitch) = app.midi.audition.sounding(track) {
         painter.rect_filled(key_rect(pitch), 1.0, t.mode_on);
     }
@@ -2598,6 +2644,7 @@ mod tests {
         let len_ticks = s.tempo.samples_to_ticks(c.end(), s.sample_rate) - base;
         let sequence = sequence.clone();
         let g = Roll {
+            row_h: ROW_H,
             timeline: None,
             slip: false,
             sequence: &sequence,
@@ -2660,6 +2707,13 @@ mod tests {
         assert_eq!((step % dotted, step % (TICKS_PER_QUARTER * 4)), (0, 0), "lines are snap positions on bars: {step}");
         assert!((len / step) <= 251, "{} lines", len / step);
         assert!(grid_stride(0, 0.0) >= TICKS_PER_QUARTER * 4, "a zero grid or width still advances");
+    }
+
+    #[test]
+    fn fit_keeps_the_whole_register_visible() {
+        assert_eq!(fit_height(180.0, 60, 60), 36.0);
+        assert_eq!(fit_height(180.0, 36, 48), 12.0);
+        assert!(fit_height(180.0, 0, 127) * 128.0 <= 180.0);
     }
 
     #[test]
@@ -3055,6 +3109,8 @@ mod tests {
             app.player = Some(player);
             let ctx = egui::Context::default();
             crate::framework::install_headless(&ctx);
+            // This fixture draws at a known fraction of a clip regardless of the arrangement zoom.
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-time-link"), false));
             let mut rig = NoteRig { app, ctx, clip, track, at: egui::Pos2::ZERO, time: 0.0, focused: true };
             for _ in 0..6 {
                 rig.frame(vec![]);
@@ -3495,7 +3551,7 @@ mod tests {
     fn a_dragged_note_sounds_each_pitch_it_reaches_once() {
         let mut rig = NoteRig::new();
         let before = rig.notes()[0];
-        let up = |rows: f32| rig.at - vec2(0.0, ROW_H * rows);
+        let up = |rows: f32| rig.at - vec2(0.0, rig.first_bounds().height() * rows);
         let (third, fourth) = (up(3.0), up(4.0));
         rig.down();
         rig.frame(vec![egui::Event::PointerMoved(third)]);
@@ -3512,7 +3568,7 @@ mod tests {
     #[test]
     fn a_dragged_note_stays_silent_after_stop_cut_it() {
         let mut rig = NoteRig::new();
-        let third = rig.at - vec2(0.0, ROW_H * 3.0);
+        let third = rig.at - vec2(0.0, rig.first_bounds().height() * 3.0);
         rig.down();
         rig.app.run("transport.stop", json!({})).unwrap();
         rig.frame(vec![]);
@@ -3526,7 +3582,7 @@ mod tests {
     #[test]
     fn a_dragged_note_stays_silent_when_space_comes_in_the_pass_that_reaches_a_new_pitch() {
         let mut rig = NoteRig::new();
-        let up = |rig: &NoteRig, rows: f32| rig.at - vec2(0.0, ROW_H * rows);
+        let up = |rig: &NoteRig, rows: f32| rig.at - vec2(0.0, rig.first_bounds().height() * rows);
         rig.down();
         let space = egui::Event::Key { key: egui::Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
         let third = up(&rig, 3.0);
