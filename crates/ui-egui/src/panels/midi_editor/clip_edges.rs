@@ -13,7 +13,8 @@ const GRIP: egui::Vec2 = vec2(9.0, 18.0);
 /// past the other end of the clip. `None` if it has not moved a step, even on a clip shorter than
 /// the grid.
 fn dragged_to(g: &Roll<'_>, start: bool, dx: f32) -> Option<i64> {
-    let by = g.snap(dx / g.px_per_tick.max(f32::EPSILON));
+    let edge = if start { g.x_of(0) } else { g.x_at_tick(g.span_ticks) };
+    let by = g.snap((g.pointer_tick(edge + dx) - g.pointer_tick(edge)) as f32);
     (by != 0).then(|| landing(by, start, g.len_ticks, g.grid_ticks))
 }
 
@@ -45,8 +46,11 @@ fn key_steps(ui: &Ui, id: egui::Id) -> Option<i64> {
 pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
     let color = crate::theme::Tokens::current().text;
     let ends =
-        [(true, g.roll.min.x, 1.0, crate::localization::text("Clip Start")), (false, g.roll.max.x, -1.0, crate::localization::text("Clip End"))];
+        [(true, g.x_of(0), 1.0, crate::localization::text("Clip Start")), (false, g.x_at_tick(g.span_ticks), -1.0, crate::localization::text("Clip End"))];
     for (start, x, inward, name) in ends {
+        if !g.roll.x_range().contains(x) {
+            continue;
+        }
         let rect = Rect::from_two_pos(pos2(x, g.roll.min.y), pos2(x + inward * GRIP.x, g.roll.min.y + GRIP.y));
         let resp = ui.interact(rect, ui.scope_id().with(("clip-edge", cid.0, start)), Sense::drag());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, name));
