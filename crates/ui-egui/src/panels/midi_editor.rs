@@ -635,9 +635,9 @@ fn is_black(p: i32) -> bool {
 }
 
 /// How far into a note `width` points wide each end's trim zone reaches: a third of the note, at
-/// most 8 points. Wide notes get a zone easy to hit, and the middle third of every note still moves it.
+/// most 12 points. Wide notes get a zone easy to hit, and the middle third of every note still moves it.
 fn trim_zone(width: f32) -> f32 {
-    (width / 3.0).min(8.0)
+    (width / 3.0).min(12.0)
 }
 
 /// A note's start and length after trimming `end` by `dx` ticks. The other end stays put, and the
@@ -692,6 +692,8 @@ fn reselected(notes: &[soundcraft_midi::Note], others: &[soundcraft_midi::Note],
 /// The piano roll's geometry: where it is drawn and how ticks and pitches map onto it.
 #[derive(Clone, Copy)]
 struct Roll<'a> {
+    timeline: Option<(&'a Session, f32)>,
+    slip: bool,
     sequence: &'a soundcraft_midi::Sequence,
     /// The Humanize popup's live preview: what its Apply would make of `sequence`'s notes, in the
     /// same order. Drawn in their place, over outlines of where they are now; never edited.
@@ -723,11 +725,28 @@ impl<'a> Roll<'a> {
 
     /// Map clip-relative ticks and horizontal positions using the actual clip bounds.
     fn x_at_tick(&self, tick: f64) -> f32 {
+        if let Some((s, left)) = self.timeline {
+            let at = self.start_tick + tick;
+            let whole = at.floor() as i64;
+            let sample = s.tempo.tick_to_samples(whole, s.sample_rate);
+            let next = s.tempo.tick_to_samples(whole.saturating_add(1), s.sample_rate);
+            let offset = (sample - s.edit.zoom.scroll) as f64 + (next - sample) as f64 * at.fract();
+            return left + (offset / s.edit.zoom.samples_per_px.max(0.01)) as f32;
+        }
         self.roll.min.x + (tick / self.span_ticks) as f32 * self.roll.width()
     }
 
     fn tick_at_x(&self, x: f32) -> f64 {
-        ((f64::from(x) - f64::from(self.roll.min.x)) / f64::from(self.roll.width())).clamp(0.0, 1.0) * self.span_ticks
+        self.pointer_tick(x).clamp(0.0, self.span_ticks)
+    }
+
+    fn pointer_tick(&self, x: f32) -> f64 {
+        if let Some((s, left)) = self.timeline {
+            let offset = soundcraft_time::to_samples(f64::from(x - left) * s.edit.zoom.samples_per_px.max(0.01));
+            let sample = s.edit.zoom.scroll.saturating_add(offset).max(0);
+            return s.tempo.samples_to_ticks_f(sample, s.sample_rate) - self.start_tick;
+        }
+        ((f64::from(x) - f64::from(self.roll.min.x)) / f64::from(self.roll.width())) * self.span_ticks
     }
 
     fn y_of(&self, pitch: i32) -> f32 {
@@ -736,6 +755,15 @@ impl<'a> Roll<'a> {
 
     fn pitch_at(&self, y: f32) -> i32 {
         127 - ((y - self.roll.min.y + self.scroll) / ROW_H).floor() as i32
+    }
+
+    fn drag_ticks(&self, from: f32, to: f32) -> i64 {
+        let delta = self.pointer_tick(to) - self.pointer_tick(from);
+        if self.slip { delta.round() as i64 } else { self.snap(delta as f32) }
+    }
+
+    fn step(&self) -> i64 {
+        if self.slip { 1 } else { self.grid_ticks }
     }
 
     /// The pitches whose rows are at least partly in view.
@@ -763,6 +791,22 @@ impl<'a> Roll<'a> {
             };
             r.contains(pos).then_some((i, end))
         })
+    }
+
+    // Only Select gets extra space. Never steal the body of an adjacent note, a pencil click or an erase.
+    fn grip(&self, pos: egui::Pos2, extend: bool) -> Option<(usize, Option<NoteEnd>)> {
+        let direct = self.hit(pos);
+        if direct.is_some() || !extend {
+            return direct;
+        }
+        self.sequence.notes.iter().enumerate().rev().filter_map(|(i, n)| {
+            let r = self.note_rect(n.start, n.length, i32::from(n.pitch));
+            if !r.y_range().contains(pos.y) {
+                return None;
+            }
+            let (distance, end) = if pos.x < r.min.x { (r.min.x - pos.x, NoteEnd::Start) } else { (pos.x - r.max.x, NoteEnd::End) };
+            (distance <= 5.0).then_some((distance, i, end))
+        }).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, i, end)| (i, Some(end)))
     }
 
     /// `tk` ticks, rounded to the grid.
@@ -812,7 +856,17 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         super::step_grid::show(app, &mut ui.new_child(egui::UiBuilder::new().id_salt("step_grid_view").max_rect(body)), focus_grid);
         return;
     }
-    let info_x = tool_palette(app, ui, header, palette_x);
+    let mut info_x = tool_palette(app, ui, header, palette_x);
+    let id = egui::Id::unique("soundcraft-midi-time-link");
+    let mut linked = ui.ctx().data_mut(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    if MidiEditorView::current(app.engine.session()) == MidiEditorView::PianoRoll {
+        let button = Rect::from_min_size(pos2(info_x, header.min.y), vec2(48.0, header.height()));
+        if ui.place(button, egui::Button::new("Sync").selected(linked)).on_hover_text("Follow Edit timeline zoom and scroll").clicked() {
+            linked = !linked;
+            ui.ctx().data_mut(|d| d.insert_temp(id, linked));
+        }
+        info_x += 52.0;
+    }
     live_region(app, ui, header);
     let Some(cid) = target_clip(app) else {
         empty_state(app, ui, full, header);
@@ -921,7 +975,14 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let base_tick = s.tempo.samples_to_ticks(clip.start, sr);
     let len_ticks = (s.tempo.samples_to_ticks(clip.end(), sr) - base_tick).max(1);
     let roll = Rect::from_min_max(pos2(full.min.x + KEY_W, body_top), pos2(full.max.x - 4.0, full.max.y - VEL_H - 4.0));
-    let keys = Rect::from_min_max(pos2(full.min.x, roll.min.y), pos2(roll.min.x, roll.max.y));
+    let [left, _, right, _] = app.edit_layout.timeline;
+    let timeline = (linked && right.min(roll.max.x) > left.max(roll.min.x)).then_some((s.as_ref(), left));
+    let mut roll = roll;
+    if timeline.is_some() {
+        roll.min.x = left.max(roll.min.x);
+        roll.max.x = right.min(roll.max.x);
+    }
+    let keys = Rect::from_min_max(pos2(roll.min.x - KEY_W, roll.min.y), pos2(roll.min.x, roll.max.y));
     let vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, full.max.y - 2.0));
     // Vertical range: centre on a clip's notes the first time the roll shows it.
     let rows = (roll.height() / ROW_H).floor() as i32;
@@ -961,9 +1022,15 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let scroll = app.midi.scroll;
     let px_per_tick = roll.width() / span_ticks as f32;
     let preview = preview.filter(|p| p.len() == sequence.notes.len());
-    let g = Roll { sequence, preview: preview.as_deref(), roll, keys, vel, px_per_tick, start_tick, span_ticks, len_ticks, scroll, grid_ticks, rows };
+    let slip = s.edit.edit_mode == soundcraft_model::EditMode::Slip;
+    let mut g = Roll { timeline, slip, sequence, preview: preview.as_deref(), roll, keys, vel, px_per_tick, start_tick, span_ticks, len_ticks, scroll, grid_ticks, rows };
+    if timeline.is_some() {
+        let visible = g.tick_at_x(roll.max.x) - g.tick_at_x(roll.min.x);
+        g.px_per_tick = roll.width() / visible.max(1.0) as f32;
+    }
     let painter = ui.painter().with_clip_rect(roll.union(keys));
     draw_roll_background(&painter, &g);
+    let painter = ui.painter().with_clip_rect(roll);
     // The insertion point is shared with the Edit window.
     let cursor = s.edit.selection.start;
     if (clip.start..=clip.end()).contains(&cursor) {
@@ -1544,15 +1611,17 @@ fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
     }
     // Grid.
     let step = grid_stride(grid_ticks, px_per_tick);
-    let mut tick = 0;
-    while tick <= len_ticks {
+    let mut tick = (g.tick_at_x(roll.min.x) as i64 / step) * step;
+    let last = len_ticks.min(g.tick_at_x(roll.max.x).ceil() as i64);
+    while tick <= last {
         let bar = tick % (TICKS_PER_QUARTER * 4) == 0;
         let x = g.x_of(tick);
         painter.line_segment(
             [pos2(x, roll.min.y), pos2(x, roll.max.y)],
             Stroke::new(1.0, if bar { Color32::from_rgb(80, 80, 86) } else { Color32::from_rgb(50, 50, 54) }),
         );
-        tick = tick.saturating_add(step);
+        let Some(next) = tick.checked_add(step) else { break };
+        tick = next;
     }
 }
 
@@ -1581,7 +1650,7 @@ fn grid_stride(grid_ticks: i64, px_per_tick: f32) -> i64 {
 
 /// The notes, with a drag in progress applied.
 fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color32) {
-    let Roll { sequence, preview, grid_ticks, .. } = *g;
+    let Roll { sequence, preview, .. } = *g;
     // A Humanize preview: outlines where the notes it moves or resizes are now.
     if let Some(preview) = preview {
         let ghost = Stroke::new(1.0, Tokens::current().text_dim);
@@ -1610,7 +1679,7 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
             && (d.index == i || (d.trim.is_none() && sel && app.midi.selected.contains(&d.index)))
         {
             match d.trim {
-                Some(end) => (st, ln) = trimmed(st, ln, end, d.dx_ticks, grid_ticks, trim_room(&sequence.notes, i)),
+                Some(end) => (st, ln) = trimmed(st, ln, end, d.dx_ticks, g.step(), trim_room(&sequence.notes, i)),
                 None => {
                     // A copy leaves the note where it is: draw it there, and the copy where it lands.
                     if d.copy {
@@ -1682,7 +1751,7 @@ fn note_pointer(
     edit_pencil: bool,
     (label, playhead): (&str, Option<i64>),
 ) {
-    let Roll { sequence, roll, px_per_tick, grid_ticks, .. } = *g;
+    let Roll { sequence, roll, grid_ticks, .. } = *g;
     // Interaction.
     // With notes, the one the keyboard is on is the Tab stop.
     let sense = if sequence.notes.is_empty() { Sense::click_and_drag() } else { Sense::CLICK | Sense::DRAG };
@@ -1710,7 +1779,7 @@ fn note_pointer(
     if resp.drag_started()
         && let Some(p) = ui.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos())
     {
-        if let Some((i, trim)) = g.hit(p) {
+        if let Some((i, trim)) = g.grip(p, !pencil) {
             if !app.midi.selected.contains(&i) {
                 app.midi.selected = vec![i];
             }
@@ -1754,7 +1823,7 @@ fn note_pointer(
     if resp.dragged()
         && let (Some(d), Some(p)) = (&mut app.midi.drag, resp.interact_pointer_pos())
     {
-        d.dx_ticks = g.snap((p.x - d.start.x) / px_per_tick);
+        d.dx_ticks = g.drag_ticks(d.start.x, p.x);
         d.dy_semi = -((p.y - d.start.y) / ROW_H).round() as i64;
         d.copy = ui.input(|i| i.modifiers.alt);
     }
@@ -1769,7 +1838,7 @@ fn note_pointer(
             if let Some(n) = sequence.notes.get(d.index)
                 && d.dx_ticks != 0
             {
-                let (start, length) = trimmed(n.start, n.length, end, d.dx_ticks, grid_ticks, trim_room(&sequence.notes, d.index));
+                let (start, length) = trimmed(n.start, n.length, end, d.dx_ticks, g.step(), trim_room(&sequence.notes, d.index));
                 // A trim held back by a neighbour changes nothing: no command, so no empty undo step.
                 if (start, length) != (n.start, n.length) {
                     let others: Vec<_> =
@@ -1803,7 +1872,7 @@ fn note_pointer(
         }
     }
     note_sound(app, ui, g, track, &resp);
-    trim_feedback(app, ui, g, &resp);
+    trim_feedback(app, ui, g, &resp, !pencil);
     if resp.clicked()
         && let Some(p) = resp.interact_pointer_pos()
     {
@@ -1819,7 +1888,11 @@ fn note_pointer(
             }
             None if pencil => {
                 let pitch = g.pitch_at(p.y).clamp(0, 127);
-                let start = (((p.x - roll.min.x) / px_per_tick) as i64 / grid_ticks) * grid_ticks;
+                let raw = g.pointer_tick(p.x);
+                if !(0.0..g.span_ticks).contains(&raw) {
+                    return;
+                }
+                let start = if g.slip { (raw.round() as i64).min(g.len_ticks - 1) } else { raw as i64 / grid_ticks * grid_ticks };
                 let _ = app.run(
                     "midi.note_add",
                     json!({"clip": cid.0, "pitch": pitch, "start_ticks": start.max(0), "length_ticks": grid_ticks, "velocity": 100}),
@@ -2004,16 +2077,23 @@ fn clip_segment(a: egui::Pos2, b: egui::Pos2, r: Rect) -> Option<(egui::Pos2, eg
 /// Over a note's trim zone, and through a trim drag, the pointer becomes a horizontal resize
 /// cursor and a bracket marks the end being trimmed. The bracket's shape, not only its colour, says
 /// which end it is.
-fn trim_feedback(app: &SoundApp, ui: &Ui, g: &Roll<'_>, resp: &egui::Response) {
+fn trim_feedback(app: &SoundApp, ui: &Ui, g: &Roll<'_>, resp: &egui::Response, extend: bool) {
     let target = match &app.midi.drag {
-        Some(d) => d.trim.map(|end| (d.index, end, d.dx_ticks)),
-        None if app.midi.band.is_none() => resp.hover_pos().and_then(|p| g.hit(p)).and_then(|(i, end)| Some((i, end?, 0))),
+        Some(d) => Some((d.index, d.trim, d.dx_ticks)),
+        None if app.midi.band.is_none() => resp.hover_pos().and_then(|p| g.grip(p, extend)).map(|(i, end)| (i, end, 0)),
         None => None,
     };
     let Some((i, end, dx)) = target else { return };
     let Some(n) = g.sequence.notes.get(i) else { return };
-    ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
-    let (start, length) = trimmed(n.start, n.length, end, dx, g.grid_ticks, trim_room(&g.sequence.notes, i));
+    let Some(end) = end else {
+        ui.ctx().set_cursor_icon(CursorIcon::Move);
+        return;
+    };
+    ui.ctx().set_cursor_icon(match end {
+        NoteEnd::Start => CursorIcon::ResizeWest,
+        NoteEnd::End => CursorIcon::ResizeEast,
+    });
+    let (start, length) = trimmed(n.start, n.length, end, dx, g.step(), trim_room(&g.sequence.notes, i));
     let r = g.note_rect(start, length, i32::from(n.pitch));
     // A square bracket on the end, its arms pointing into the note: `[` on the start, `]` on the end.
     let (x, inward) = match end {
@@ -2513,6 +2593,8 @@ mod tests {
         let len_ticks = s.tempo.samples_to_ticks(c.end(), s.sample_rate) - base;
         let sequence = sequence.clone();
         let g = Roll {
+            timeline: None,
+            slip: false,
             sequence: &sequence,
             preview: None,
             roll: Rect::NOTHING,
@@ -2573,6 +2655,14 @@ mod tests {
         assert_eq!((step % dotted, step % (TICKS_PER_QUARTER * 4)), (0, 0), "lines are snap positions on bars: {step}");
         assert!((len / step) <= 251, "{} lines", len / step);
         assert!(grid_stride(0, 0.0) >= TICKS_PER_QUARTER * 4, "a zero grid or width still advances");
+    }
+
+    #[test]
+    fn slip_trim_can_leave_a_single_tick() {
+        let room = (0, i64::MAX);
+        assert_eq!(trimmed(100, 120, NoteEnd::Start, 119, 1, room), (219, 1));
+        assert_eq!(trimmed(100, 120, NoteEnd::End, -119, 1, room), (100, 1));
+        assert_eq!(trimmed(100, 120, NoteEnd::End, -119, 120, room), (100, 120));
     }
 
     #[test]
