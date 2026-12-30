@@ -1028,6 +1028,11 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         let visible = g.tick_at_x(roll.max.x) - g.tick_at_x(roll.min.x);
         g.px_per_tick = roll.width() / visible.max(1.0) as f32;
     }
+    #[cfg(test)]
+    if let Some(n) = sequence.notes.first() {
+        let bounds = g.note_rect(n.start, n.length, i32::from(n.pitch));
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("midi-test-first-note"), bounds));
+    }
     let painter = ui.painter().with_clip_rect(roll.union(keys));
     draw_roll_background(&painter, &g);
     let painter = ui.painter().with_clip_rect(roll);
@@ -3064,6 +3069,8 @@ mod tests {
             rig.app.run("midi.notes_velocity", json!({"clip": clip, "indices": [0], "set": 57})).unwrap();
             rig.time += 10.0;
             rig.frame(vec![]);
+            // In Slip the drawing point is the left edge. Move tests must grab the body.
+            rig.at = rig.first_bounds().center();
             assert_eq!(rig.sent(), (0, 0), "drawing a note sounds nothing");
             rig
         }
@@ -3105,6 +3112,10 @@ mod tests {
                 self.app.uptime += secs / 4.0;
                 self.frame(vec![]);
             }
+        }
+
+        fn first_bounds(&self) -> Rect {
+            self.ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique("midi-test-first-note"))).unwrap()
         }
 
         fn notes(&self) -> Vec<Note> {
@@ -3462,6 +3473,22 @@ mod tests {
         rig.focused = true;
         rig.wait(1.0);
         assert_eq!((rig.sounding(), rig.sent()), (false, (1, 1)), "not struck again with the button still down");
+    }
+
+    #[test]
+    fn select_distinguishes_both_ends_from_the_body() {
+        for edge in [Some(NoteEnd::Start), None, Some(NoteEnd::End)] {
+            let mut rig = NoteRig::new();
+            let bounds = rig.first_bounds();
+            rig.at.x = match edge {
+                Some(NoteEnd::Start) => bounds.min.x + 0.5,
+                Some(NoteEnd::End) => bounds.max.x - 0.5,
+                None => bounds.center().x,
+            };
+            rig.down();
+            rig.frame(vec![egui::Event::PointerMoved(rig.at + vec2(16.0, 0.0))]);
+            assert_eq!(rig.app.midi.drag.as_ref().unwrap().trim, edge);
+        }
     }
 
     #[test]
