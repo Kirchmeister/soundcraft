@@ -182,6 +182,36 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui) {
 mod tests {
     use super::*;
     #[test]
+    fn sample_library_transfers_a_sound_without_the_input_file() {
+        let dir = std::env::temp_dir().join(format!("sc-midi-library-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let original = dir.join("input.wav");
+        let mut bytes = craft_audio::wav_float_header(48000, 1, 960).unwrap();
+        for frame in 0..960 { bytes.extend_from_slice(&((frame as f32 * 0.04).sin() * 0.1).to_le_bytes()); }
+        std::fs::write(&original, bytes).unwrap();
+        let demo = || SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let mut a = demo();
+        let t = a.engine.session().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+        a.run("mix.sampler_load", json!({"track":t.0,"path":original,"params":{"root_note":48}})).unwrap();
+        save(a.engine.session(), t, &dir, "Bass").unwrap();
+        assert!(save(a.engine.session(), t, &dir, "Bass").is_err());
+        std::fs::remove_file(original).unwrap();
+        let mut b = demo();
+        let manifest = dir.join("Bass.json");
+        assign(&mut b, t, &manifest).unwrap();
+        let ins = b.engine.session().track(t).unwrap().instrument.as_ref().unwrap();
+        assert_eq!(ins.params.get("root_note").copied(), Some(48.0));
+        let id = ins.sample.unwrap();
+        std::fs::remove_file(dir.join("Bass.wav")).unwrap();
+        assert!(assign(&mut b, t, &manifest).is_err());
+        let s = b.engine.session();
+        assert_eq!(s.track(t).unwrap().instrument.as_ref().unwrap().sample, Some(id));
+        assert!(s.pool.get(id).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn library_names_stay_in_the_folder() {
         for bad in ["", "..", "a/b", "a:b", "NUL", "a.", "COM1.wav"] { assert!(!valid(bad)); }
         assert!(valid("Bässe 2.0 (C2)"));
