@@ -1,0 +1,29 @@
+name: MIDI Windows test
+on:
+  push:
+    branches: [midi-slip-sync-021]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update
+      - run: cargo +stable build --locked --release -p soundcraft --bin soundcraft
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SoundCraft-MIDI-portable
+          path: target/release/soundcraft.exe
+          if-no-files-found: error
+      - run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" midi-test.iss'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SoundCraft-MIDI-Setup
+          path: dist/SoundCraft-MIDI-Setup.exe
+          if-no-files-found: error
+      - run: cargo +stable test --locked --release -p soundcraft-ui-egui --lib midi_editor
