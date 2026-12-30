@@ -42,12 +42,35 @@ jobs:
       - if: matrix.task == 'tests'
         run: cargo +stable test --locked --release -p soundcraft-ui-egui --lib -- midi_editor sample_library
       - if: matrix.task == 'installer'
-        run: cargo +stable build --locked --release -p soundcraft --bin soundcraft
+        run: cargo +stable build --locked --release -p soundcraft --bin soundcraft -p soundcraft-cli --bin soundcraft-cli
+      - if: matrix.task == 'installer'
+        name: Check CLI options and build CLI-only installer
+        run: |
+          $cli = ".\target\release\soundcraft-cli.exe"
+          & $cli --version
+          if ($LASTEXITCODE) { throw "CLI version failed" }
+          $help = & $cli app --help | Out-String
+          if ($LASTEXITCODE -or $help -notmatch 'token-file' -or $help -notmatch 'control') { throw "Missing CLI options" }
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" midi-cli.iss
+      - if: matrix.task == 'installer'
+        uses: actions/upload-artifact@v4
+        with:
+          name: SoundCraft-MIDI-CLI-Setup
+          path: dist/SoundCraft-MIDI-CLI-Setup.exe
+          if-no-files-found: error
+      - if: matrix.task == 'installer'
+        uses: actions/upload-artifact@v4
+        with:
+          name: soundcraft-cli
+          path: target/release/soundcraft-cli.exe
+          if-no-files-found: error
       - if: matrix.task == 'installer'
         uses: actions/upload-artifact@v4
         with:
           name: SoundCraft-Library-portable
-          path: target/release/soundcraft.exe
+          path: |
+            target/release/soundcraft.exe
+            target/release/soundcraft-cli.exe
           if-no-files-found: error
       - if: matrix.task == 'installer'
         run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" midi-test.iss'
@@ -57,3 +80,34 @@ jobs:
           name: SoundCraft-Library-Setup
           path: dist/SoundCraft-MIDI-Setup.exe
           if-no-files-found: error
+      - if: matrix.task == 'installer'
+        name: Verify installation and authenticated local control
+        timeout-minutes: 4
+        run: |
+          $dir = "$env:LOCALAPPDATA\Programs\SoundCraftMidiTest"
+          $cli = "$dir\soundcraft-cli.exe"
+          $exe = "$dir\soundcraft.exe"
+          $setup = Start-Process .\dist\SoundCraft-MIDI-Setup.exe -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -Wait
+          if ($setup.ExitCode -ne 0) { throw "Test installer failed" }
+          $original = (Get-FileHash $exe).Hash
+          Remove-Item -LiteralPath $cli
+          $setup = Start-Process .\dist\SoundCraft-MIDI-CLI-Setup.exe -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -Wait
+          if ($setup.ExitCode -ne 0 -or (Get-FileHash $exe).Hash -ne $original -or (Get-FileHash $cli).Hash -ne (Get-FileHash .\target\release\soundcraft-cli.exe).Hash) { throw "CLI install mismatch" }
+          $log = "$env:RUNNER_TEMP\startup.txt"
+          $app = Start-Process $exe -ArgumentList '--control 7979 --no-audio --no-update-check' -RedirectStandardOutput $log -PassThru
+          try {
+            for ($n = 0; $n -lt 60; $n++) {
+              Start-Sleep 1
+              $line = Get-Content $log | Where-Object { $_ -like 'SOUNDCRAFT_CONTROL_TOKEN_FILE=*' } | Select-Object -First 1
+              if ($line -or $app.HasExited) { break }
+            }
+            if (!$line) { throw "No token file path from app" }
+            $tokenPath = $line.Substring('SOUNDCRAFT_CONTROL_TOKEN_FILE='.Length)
+            foreach ($flag in '--control','--port') {
+              & $cli app $flag 7979 --token-file $tokenPath session.inspect | Out-Null
+              if ($LASTEXITCODE) { throw "Control test failed for $flag" }
+              Write-Host "Authenticated session.inspect succeeded with $flag"
+            }
+          } finally {
+            if (!$app.HasExited) { $app.Kill() }
+          }
