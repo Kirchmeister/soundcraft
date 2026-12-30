@@ -1,12 +1,23 @@
-name: MIDI Windows test
+name: MIDI Library Windows
 on:
   push:
-    branches: [midi-slip-sync-021]
+    branches: [midi-library-021]
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: midi-library-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_PROFILE_RELEASE_LTO: 'off'
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: '2'
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '64'
 jobs:
   windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [installer, tests]
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
@@ -14,16 +25,35 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup update stable --no-self-update
-      - run: cargo +stable build --locked --release -p soundcraft --bin soundcraft
-      - uses: actions/upload-artifact@v4
+      - id: compiler
+        run: '"rust=$(rustc +stable --version)" >> $env:GITHUB_OUTPUT'
+      - uses: actions/cache@v4
         with:
-          name: SoundCraft-MIDI-portable
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+          key: midi-v1-${{ matrix.task }}-${{ steps.compiler.outputs.rust }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            midi-v1-${{ matrix.task }}-${{ steps.compiler.outputs.rust }}-${{ hashFiles('Cargo.lock') }}-
+      - if: matrix.task == 'tests'
+        run: cargo +stable test --locked --release -p soundcraft-ui-egui --lib -- midi_editor sample_library
+      - if: matrix.task == 'installer'
+        run: cargo +stable build --locked --release -p soundcraft --bin soundcraft
+      - if: matrix.task == 'installer'
+        uses: actions/upload-artifact@v4
+        with:
+          name: SoundCraft-Library-portable
           path: target/release/soundcraft.exe
           if-no-files-found: error
-      - run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" midi-test.iss'
-      - uses: actions/upload-artifact@v4
+      - if: matrix.task == 'installer'
+        run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" midi-test.iss'
+      - if: matrix.task == 'installer'
+        uses: actions/upload-artifact@v4
         with:
-          name: SoundCraft-MIDI-Setup
+          name: SoundCraft-Library-Setup
           path: dist/SoundCraft-MIDI-Setup.exe
           if-no-files-found: error
-      - run: cargo +stable test --locked --release -p soundcraft-ui-egui --lib midi_editor
