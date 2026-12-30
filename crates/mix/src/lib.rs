@@ -233,6 +233,18 @@ pub fn strip_processing_format(t: &Track, main_ch: usize) -> ChannelFormat {
     strip::strip_format(t, strip::strip_channels(t, main_ch))
 }
 
+/// Resolve a missing sampler source for playback only. Never rewrite the session:
+/// a relink restores the real instrument. An intentionally empty sampler stays silent.
+pub fn playback_instrument<'a>(s: &Session, t: &'a Track) -> Option<&'a Insert> {
+    static DEFAULT: std::sync::LazyLock<Insert> = std::sync::LazyLock::new(|| Insert::new("subtractive_synth"));
+    let ins = t.instrument.as_ref()?;
+    if ins.plugin == "sampler" && ins.sample.is_some_and(|id| s.pool.get(id).is_none()) {
+        Some(&*DEFAULT)
+    } else {
+        Some(ins)
+    }
+}
+
 /// Renders sessions. Keep one per playback stream; plugin state persists across blocks.
 pub struct MixEngine {
     /// Bands held soloed for listening (see [`BandAudition`]).
@@ -568,7 +580,7 @@ impl MixEngine {
     pub fn resend_param(&mut self, s: &Session, track: TrackId, slot: usize, id: &str) {
         let (Some(t), Some(strip)) = (s.track(track), self.strips.get_mut(&track)) else { return };
         let (ins, live) = if slot == INSTRUMENT_SLOT {
-            (t.instrument.as_ref(), strip.instrument.as_mut())
+            (playback_instrument(s, t), strip.instrument.as_mut())
         } else {
             (t.mixer.inserts.get(slot).and_then(Option::as_ref), strip.plugins.get_mut(slot).and_then(Option::as_mut))
         };
@@ -1011,7 +1023,7 @@ impl MixEngine {
                     sync_impulse(slot, i, s, cx.external);
                 }
             }
-            let want = t.instrument.as_ref();
+            let want = playback_instrument(s, t);
             let ich = ch.max(2);
             if strip.instrument.as_ref().map(|p| (p.id.as_str(), p.ch)) != want.map(|i| (i.plugin.as_str(), ich))
                 || (want.is_some() && cx.waiting(t.id, INSTRUMENT_SLOT))

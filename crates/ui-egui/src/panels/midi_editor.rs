@@ -3532,6 +3532,24 @@ mod tests {
     }
 
     #[test]
+    fn linked_roll_moves_by_the_same_number_of_pixels_as_the_timeline() {
+        let mut rig = NoteRig::new();
+        rig.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("soundcraft-midi-time-link"), true));
+        for _ in 0..3 {
+            rig.frame(vec![]);
+        }
+        assert!(rig.app.midi.follow_link);
+        let x = rig.first_bounds().min.x;
+        let before = rig.app.engine.session().edit.zoom.scroll;
+        rig.app.engine.execute("view.scroll", &json!({"by_px": 32.0})).unwrap();
+        rig.frame(vec![]);
+        let s = rig.app.engine.session();
+        let delta = (s.edit.zoom.scroll - before) as f64 / s.edit.zoom.samples_per_px;
+        assert!(delta > 0.0);
+        assert!((x - rig.first_bounds().min.x - delta as f32).abs() < 0.1);
+    }
+
+    #[test]
     fn select_distinguishes_both_ends_from_the_body() {
         for edge in [Some(NoteEnd::Start), None, Some(NoteEnd::End)] {
             let mut rig = NoteRig::new();

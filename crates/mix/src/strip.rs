@@ -1016,7 +1016,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         // loaded from a session (or set via `mix.insert_state`) never reach the plugin
         // instance and the rendered audio matches the plugin's defaults — e.g. a saved
         // `level = -12 dB` sounds the same as `level = -6 dB`.
-        if let Some(ins) = &t.instrument {
+        if let Some(ins) = t.instrument.as_ref().filter(|ins| ins.plugin == inst.id) {
             apply_params(inst, ins, t, INSTRUMENT_SLOT, pos);
         }
         inst.plugin.set_transport(transport);
@@ -1090,7 +1090,7 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             strip.restore_controllers = true;
         }
         let steps = &mut strip.steps;
-        let mut run = |inst: &mut PluginSlot, buf: &mut [Vec<f32>]| match &t.instrument {
+        let mut run = |inst: &mut PluginSlot, buf: &mut [Vec<f32>]| match t.instrument.as_ref().filter(|ins| ins.plugin == inst.id) {
             Some(ins) => {
                 run_plugin(inst, ins, t, INSTRUMENT_SLOT, (pos.into(), frames, transport.playing), buf, steps);
             }

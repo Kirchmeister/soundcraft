@@ -520,11 +520,11 @@ impl PartsMaker {
             if let Some(sends) = made_lfe.as_ref().map(|f| f.sends.len()).or_else(|| had.lfe.get(&t.id).copied().filter(|_| had_ch.is_some())) {
                 now.lfe.insert(t.id, sends);
             }
-            let audio = t.instrument.as_ref().and_then(|i| i.sample).and_then(|id| s.pool.get(id));
+            let audio = crate::playback_instrument(s, t).and_then(|i| i.sample).and_then(|id| s.pool.get(id));
             if let Some(audio) = audio {
                 let place = Arc::as_ptr(audio) as usize;
                 now.samples.insert(t.id, place);
-                let same_plugin = had.slots.get(&(t.id, INSTRUMENT_SLOT)) == t.instrument.as_ref().map(|i| (i.plugin.clone(), ch.max(2))).as_ref();
+                let same_plugin = had.slots.get(&(t.id, INSTRUMENT_SLOT)) == crate::playback_instrument(s, t).map(|i| (i.plugin.clone(), ch.max(2))).as_ref();
                 if had.samples.get(&t.id) != Some(&place) || !same_plugin {
                     samples.push((t.id, Arc::clone(audio), sample_source(audio)));
                 }
@@ -541,7 +541,7 @@ impl PartsMaker {
                 new_lfe.push((t.id, feeds));
             }
             let inserts = t.mixer.inserts.iter().enumerate().filter_map(|(i, x)| Some((i, x.as_ref()?, ch)));
-            for (idx, ins, ch) in inserts.chain(t.instrument.as_ref().map(|x| (INSTRUMENT_SLOT, x, ch.max(2)))) {
+            for (idx, ins, ch) in inserts.chain(crate::playback_instrument(s, t).map(|x| (INSTRUMENT_SLOT, x, ch.max(2)))) {
                 let had_it = had.slots.get(&(t.id, idx)).is_some_and(|(id, c)| *id == ins.plugin && *c == ch);
                 if !had_it
                     && built_in(idx, ins)
@@ -602,7 +602,7 @@ impl PartsMaker {
 /// The insert or instrument of `s` that `p` was made for, when it is still there.
 fn insert_for<'a>(s: &'a Session, p: &PreparedInstance) -> Option<&'a Insert> {
     let t = s.track(p.track)?;
-    let ins = if p.slot == INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(p.slot)?.as_ref() };
+    let ins = if p.slot == INSTRUMENT_SLOT { crate::playback_instrument(s, t) } else { t.mixer.inserts.get(p.slot)?.as_ref() };
     ins.filter(|ins| ins.plugin == p.id)
 }
 

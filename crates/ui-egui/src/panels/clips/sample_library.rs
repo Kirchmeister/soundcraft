@@ -127,6 +127,9 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui) {
         if let Some(ins) = s.track(tid).and_then(|t| t.instrument.as_ref()) {
             let sound = ins.sample.and_then(|id| s.source(id)).map_or(ins.plugin.as_str(), |src| src.name.as_str());
             ui.label(format!("Current: {sound}"));
+            if ins.plugin == "sampler" && ins.sample.is_some_and(|id| s.pool.get(id).is_none()) {
+                ui.label("Missing audio: using default synth");
+            }
         }
         if ui.button("Load audio…").on_hover_text("Replace the target instrument with a sampler").clicked()
             && let Some(pick) = &app.services.pick_open
@@ -208,6 +211,13 @@ mod tests {
         let s = b.engine.session();
         assert_eq!(s.track(t).unwrap().instrument.as_ref().unwrap().sample, Some(id));
         assert!(s.pool.get(id).is_some());
+        let mut track = s.track(t).unwrap().clone();
+        assert_eq!(soundcraft_mix::playback_instrument(s, &track).unwrap().plugin, "sampler");
+        track.instrument.as_mut().unwrap().sample = Some(soundcraft_model::SourceId(u64::MAX));
+        assert_eq!(soundcraft_mix::playback_instrument(s, &track).unwrap().plugin, "subtractive_synth");
+        assert_eq!(track.instrument.as_ref().unwrap().plugin, "sampler");
+        track.instrument.as_mut().unwrap().sample = None;
+        assert_eq!(soundcraft_mix::playback_instrument(s, &track).unwrap().plugin, "sampler");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
