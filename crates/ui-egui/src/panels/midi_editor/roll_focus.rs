@@ -3,7 +3,7 @@
 //! The roll is one stop in the Tab order: the note the keyboard is on (the roll itself while the clip has no notes).
 //! egui's focus moves from note to note, so each one is spoken as it is reached. Only the notes near that one are
 //! published, each with its place in the whole clip, so a clip of thousands of notes costs no more than a short one.
-use super::{MidiEditorState, ROW_H, Roll, announce};
+use super::{MidiEditorState, Roll, announce};
 use crate::SoundApp;
 use crate::theme::Tokens;
 use egui::accesskit::{self, Action};
@@ -328,8 +328,8 @@ fn outline(p: &egui::Painter, r: Rect) {
 
 /// Move `scroll` so `pitch`'s row is whole.
 fn reveal(scroll: &mut f32, g: &Roll<'_>, pitch: u8) {
-    let top = f32::from(127 - pitch.min(127)) * ROW_H;
-    *scroll = scroll.min(top).max(top + ROW_H - g.roll.height());
+    let top = f32::from(127 - pitch.min(127)) * g.row_h;
+    *scroll = scroll.min(top).max(top + g.row_h - g.roll.height());
 }
 
 /// Which note a key goes to from `current`, and whether Shift was held with it: Cmd (Ctrl) with Left or Right the one
